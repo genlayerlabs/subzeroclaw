@@ -28,6 +28,14 @@ typedef struct {
     int  max_turns;
 } Config;
 
+static void validate_extra_json(const char *name, const char *raw) {
+    if (!raw || !raw[0]) return;
+    cJSON *parsed = cJSON_Parse(raw);
+    if (!parsed || !cJSON_IsObject(parsed))
+        fprintf(stderr, "warning: %s is not a valid JSON object; ignoring\n", name);
+    if (parsed) cJSON_Delete(parsed);
+}
+
 static void config_parse_line(Config *cfg, const char *key, const char *val) {
     if      (!strcmp(key, "api_key"))      snprintf(cfg->api_key,    MAX_VALUE, "%s", val);
     else if (!strcmp(key, "endpoint"))     snprintf(cfg->endpoint,   MAX_VALUE, "%s", val);
@@ -35,7 +43,11 @@ static void config_parse_line(Config *cfg, const char *key, const char *val) {
     else if (!strcmp(key, "log_dir"))      snprintf(cfg->log_dir,    MAX_PATH,  "%s", val);
     else if (!strcmp(key, "request_extra")) snprintf(cfg->request_extra, MAX_EXTRA, "%s", val);
     else if (!strcmp(key, "compact_extra")) snprintf(cfg->compact_extra, MAX_EXTRA, "%s", val);
-    else if (!strcmp(key, "max_turns"))    cfg->max_turns    = atoi(val);
+    else if (!strcmp(key, "max_turns")) {
+        int mt = atoi(val);
+        if (mt > 0) cfg->max_turns = mt;
+        else fprintf(stderr, "warning: ignoring invalid max_turns '%s' (keeping %d)\n", val, cfg->max_turns);
+    }
 }
 
 int config_load(Config *cfg) {
@@ -51,7 +63,7 @@ int config_load(Config *cfg) {
     snprintf(path, MAX_PATH, "%s/.subzeroclaw/config", home);
     FILE *f = fopen(path, "r");
     if (f) {
-        char line[2048];
+        char line[MAX_EXTRA + 256];
         while (fgets(line, sizeof(line), f)) {
             size_t len = strlen(line);
             while (len && strchr("\n\r ", line[len - 1])) line[--len] = '\0';
@@ -77,6 +89,8 @@ int config_load(Config *cfg) {
     if ((v = getenv("SUBZEROCLAW_REQUEST_EXTRA"))) snprintf(cfg->request_extra, MAX_EXTRA, "%s", v);
     if ((v = getenv("SUBZEROCLAW_COMPACT_EXTRA"))) snprintf(cfg->compact_extra, MAX_EXTRA, "%s", v);
     if (!cfg->api_key[0]) { fprintf(stderr, "error: no api_key\n"); return -1; }
+    validate_extra_json("request_extra", cfg->request_extra);
+    validate_extra_json("compact_extra", cfg->compact_extra);
 
     /* Scrub the provider config from our own environment now that it lives in cfg.
        The one tool we expose, "shell", runs commands via popen() (/bin/sh -c),
@@ -122,8 +136,17 @@ static char *http_post(const char *url, const char *api_key, const char *session
     /* A compaction's parent owns its directory and can clean it on cancellation.
        Ordinary requests own their own private directory. No config enters a shell. */
     char own_dir[] = "/tmp/.szc_http_XXXXXX";
-    if (strpbrk(api_key, "\r\n") || (session && strpbrk(session, "\r\n"))) return NULL;
-    if (!work_dir) { if (!mkdtemp(own_dir)) return NULL; work_dir = own_dir; }
+    if (strpbrk(api_key, "\r\n") || (session && strpbrk(session, "\r\n"))) {
+        fprintf(stderr, "http_post: invalid newline in header value\n");
+        return NULL;
+    }
+    if (!work_dir) {
+        if (!mkdtemp(own_dir)) {
+            fprintf(stderr, "http_post: mkdtemp failed: %s\n", strerror(errno));
+            return NULL;
+        }
+        work_dir = own_dir;
+    }
     char body_path[128], hdr_path[128], body_arg[130], hdr_arg[130];
     snprintf(body_path, sizeof(body_path), "%s/body", work_dir);
     snprintf(hdr_path, sizeof(hdr_path), "%s/headers", work_dir);
@@ -141,28 +164,41 @@ static char *http_post(const char *url, const char *api_key, const char *session
     const char *paths[] = {body_path, hdr_path}, *data[] = {body, hdr};
     for (int i = 0; i < 2; i++) {
         int fd = open(paths[i], O_WRONLY | O_CREAT | O_EXCL, 0600);
-        if (fd < 0) goto cleanup;
+        if (fd < 0) {
+            fprintf(stderr, "http_post: open %s failed: %s\n", paths[i], strerror(errno));
+            goto cleanup;
+        }
         FILE *f = fdopen(fd, "w");
         if (!f) { close(fd); goto cleanup; }
         int ok = fputs(data[i], f) >= 0;
         if (fclose(f)) ok = 0;
-        if (!ok) goto cleanup;
+        if (!ok) {
+            fprintf(stderr, "http_post: write %s failed\n", paths[i]);
+            goto cleanup;
+        }
     }
     snprintf(body_arg, sizeof(body_arg), "@%s", body_path);
     snprintf(hdr_arg, sizeof(hdr_arg), "@%s", hdr_path);
     int output[2];
-    if (pipe(output)) goto cleanup;
+    if (pipe(output)) {
+        fprintf(stderr, "http_post: pipe failed: %s\n", strerror(errno));
+        goto cleanup;
+    }
     fflush(NULL);
     pid_t pid = fork();
     if (pid == 0) {
         close(output[0]); dup2(output[1], STDOUT_FILENO); close(output[1]);
-        execlp("curl", "curl", "--silent", "--fail", "--max-time", "120",
+        execlp("curl", "curl", "--silent", "--show-error", "--fail", "--max-time", "120",
                "--header", hdr_arg, "--header", "Content-Type: application/json",
                "--data-binary", body_arg, "--url", url, (char *)NULL);
         _exit(127);
     }
     close(output[1]);
-    if (pid < 0) { close(output[0]); goto cleanup; }
+    if (pid < 0) {
+        fprintf(stderr, "http_post: fork failed: %s\n", strerror(errno));
+        close(output[0]);
+        goto cleanup;
+    }
     FILE *fp = fdopen(output[0], "r");
     if (!fp) { close(output[0]); kill(pid, SIGTERM); }
 
@@ -182,7 +218,17 @@ static char *http_post(const char *url, const char *api_key, const char *session
     int status = 0;
     pid_t waited;
     do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
-    if (waited < 0 || !WIFEXITED(status) || WEXITSTATUS(status)) { free(buf); buf = NULL; }
+    if (waited < 0) {
+        fprintf(stderr, "http_post: waitpid failed: %s\n", strerror(errno));
+        free(buf); buf = NULL;
+    } else if (WIFSIGNALED(status)) {
+        fprintf(stderr, "http_post: curl killed by signal %d\n", WTERMSIG(status));
+        free(buf); buf = NULL;
+    } else if (!WIFEXITED(status) || WEXITSTATUS(status)) {
+        fprintf(stderr, "http_post: curl failed (exit %d)\n",
+                WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        free(buf); buf = NULL;
+    }
 cleanup:
     unlink(body_path); unlink(hdr_path);
     if (work_dir == own_dir) rmdir(own_dir);
@@ -201,18 +247,24 @@ char *tool_execute(const char *name, const char *args_json) {
     cJSON *cmd_item = args ? cJSON_GetObjectItem(args, "command") : NULL;
     const char *cmd = (cmd_item && cJSON_IsString(cmd_item)) ? cmd_item->valuestring : NULL;
     if (!cmd) { if (args) cJSON_Delete(args); return strdup("error: missing 'command'"); }
-    /* Wrap as "{\n cmd \n} 2>&1": newline separators work for heredocs
+    /* Wrap as "{\n cmd \n} </dev/null 2>&1": newline separators work for heredocs
        (terminator must be alone on its line) and for commands ending in ';'.
-       The "; }" form breaks both. */
+       Redirecting stdin from /dev/null keeps shell commands from stealing bytes
+       out of subzeroclaw's piped NUL-framed turn stream. */
     size_t len = strlen(cmd);
-    char *full = malloc(len + 16);
+    static const char suffix[] = "\n} </dev/null 2>&1";
+    char *full = malloc(len + 2 + sizeof(suffix));
+    if (!full) { if (args) cJSON_Delete(args); return strdup("[exit:-1] error: out of memory"); }
     memcpy(full, "{\n", 2); memcpy(full + 2, cmd, len);
-    memcpy(full + 2 + len, "\n} 2>&1", 8);
+    memcpy(full + 2 + len, suffix, sizeof(suffix));
     if (args) cJSON_Delete(args);
     FILE *fp = popen(full, "r"); free(full);
     if (!fp) return strdup("[exit:-1] error: popen failed");
-    /* Reserve 16 bytes at the head for the "[exit:N] " prefix */
-    char *out = malloc(MAX_OUTPUT + 16);
+    static const char trunc_note[] = "\n[truncated]";
+    /* Reserve 16 bytes at the head for the "[exit:N] " prefix and room at the
+       tail for trunc_note + NUL. */
+    char *out = malloc(MAX_OUTPUT + 16 + sizeof(trunc_note));
+    if (!out) { pclose(fp); return strdup("[exit:-1] error: out of memory"); }
     size_t total = 16, n;
     /* Bound each read by the space left in `out` (cap = MAX_OUTPUT+16, with
        out[total] reserved for the trailing NUL). The previous loop kept the
@@ -224,6 +276,21 @@ char *tool_execute(const char *name, const char *args_json) {
     while (total < MAX_OUTPUT + 15 &&
            (n = fread(out + total, 1, (MAX_OUTPUT + 15) - total, fp)) > 0) {
         total += n;
+    }
+    int truncated = 0;
+    if (total == MAX_OUTPUT + 15) {
+        /* Drain up to 1 MiB so finite large outputs exit cleanly without SIGPIPE,
+           while bounding infinite producers (e.g. `yes`). */
+        char drain[4096];
+        size_t drained = 0;
+        while (drained < (1024 * 1024) && (n = fread(drain, 1, sizeof(drain), fp)) > 0) {
+            truncated = 1;
+            drained += n;
+        }
+    }
+    if (truncated) {
+        memcpy(out + total, trunc_note, sizeof(trunc_note) - 1);
+        total += sizeof(trunc_note) - 1;
     }
     out[total] = '\0';
     int status = pclose(fp);
@@ -344,7 +411,7 @@ static int parse_response(const char *body, Response *out) {
     cJSON *err = cJSON_GetObjectItem(root, "error");
     if (err) {
         cJSON *m = cJSON_GetObjectItem(err, "message");
-        fprintf(stderr, "API error: %s\n", m ? m->valuestring : "unknown");
+        fprintf(stderr, "API error: %s\n", (m && cJSON_IsString(m)) ? m->valuestring : "unknown");
         cJSON_Delete(root); return -1;
     }
     cJSON *choices = cJSON_GetObjectItem(root, "choices");
@@ -522,23 +589,28 @@ static void process_tool_calls(cJSON *tool_calls, cJSON *msgs, FILE *log) {
     cJSON *tc = NULL;
     cJSON_ArrayForEach(tc, tool_calls) {
         cJSON *id = cJSON_GetObjectItem(tc, "id");
+        if (!id || !cJSON_IsString(id)) continue;
         cJSON *fn = cJSON_GetObjectItem(tc, "function");
-        if (!id || !fn) continue;
-        cJSON *name = cJSON_GetObjectItem(fn, "name");
-        cJSON *args = cJSON_GetObjectItem(fn, "arguments");
-        if (!name || !args) continue;
-        // Log tool name with command argument
-        cJSON *parsed_args = cJSON_Parse(args->valuestring);
-        cJSON *cmd_arg = parsed_args ? cJSON_GetObjectItem(parsed_args, "command") : NULL;
-        if (cmd_arg && cJSON_IsString(cmd_arg)) {
-            char tool_log[4096];
-            snprintf(tool_log, sizeof(tool_log), "%s: %s", name->valuestring, cmd_arg->valuestring);
-            log_write(log, "TOOL", tool_log);
+        cJSON *name = fn ? cJSON_GetObjectItem(fn, "name") : NULL;
+        cJSON *args = fn ? cJSON_GetObjectItem(fn, "arguments") : NULL;
+        char *result = NULL;
+        if (!fn || !name || !cJSON_IsString(name) || !args || !cJSON_IsString(args)) {
+            log_write(log, "TOOL", "(malformed tool call)");
+            result = strdup("error: malformed tool call");
         } else {
-            log_write(log, "TOOL", name->valuestring);
+            // Log tool name with command argument
+            cJSON *parsed_args = cJSON_Parse(args->valuestring);
+            cJSON *cmd_arg = parsed_args ? cJSON_GetObjectItem(parsed_args, "command") : NULL;
+            if (cmd_arg && cJSON_IsString(cmd_arg)) {
+                char tool_log[4096];
+                snprintf(tool_log, sizeof(tool_log), "%s: %s", name->valuestring, cmd_arg->valuestring);
+                log_write(log, "TOOL", tool_log);
+            } else {
+                log_write(log, "TOOL", name->valuestring);
+            }
+            if (parsed_args) cJSON_Delete(parsed_args);
+            result = tool_execute(name->valuestring, args->valuestring);
         }
-        if (parsed_args) cJSON_Delete(parsed_args);
-        char *result = tool_execute(name->valuestring, args->valuestring);
         log_write(log, "RES", result ? result : "null");
         cJSON *tm = cJSON_CreateObject();
         cJSON_AddStringToObject(tm, "role", "tool");
@@ -573,6 +645,9 @@ static int agent_run(const Config *cfg, cJSON *msgs, cJSON *tools,
 {
     cJSON_AddItemToArray(msgs, make_msg("user", input));
     log_write(log, "USER", input);
+    int responded = 0;
+    int empty_retries = 0;
+    const int max_empty_retries = 3;
 
     for (int turn = 1; turn <= cfg->max_turns; turn++) {
         /* a background seal finished while we kept working? splice it in now —
@@ -580,16 +655,17 @@ static int agent_run(const Config *cfg, cJSON *msgs, cJSON *tools,
         compact_poll(pending, msgs, log);
         fprintf(stderr, "[%d] ...\n", turn);
         char *rb = llm_chat(cfg, msgs, tools);
-        if (!rb) return -1;
+        if (!rb) goto fail;
         Response resp;
-        if (parse_response(rb, &resp) != 0) { free(rb); return -1; }
+        if (parse_response(rb, &resp) != 0) { free(rb); goto fail; }
         free(rb);
         if (resp.usage[0]) log_write(log, "USAGE", resp.usage);
         int has_tool_calls = response_has_tool_calls(&resp);
 
         /* Discard a tool-call round with no runnable command instead of recording it,
            so the model can't few-shot off its own malformed call and spiral (codex
-           emits empty arguments:"" under load). max_turns bounds a persistent loop.
+           emits empty arguments:"" under load). Cap consecutive retries so we don't
+           burn all max_turns silently.
 
            Integrity (object §3): the discard drops BOTH halves of the round
            atomically — the assistant msg is never appended and process_tool_calls
@@ -599,10 +675,17 @@ static int agent_run(const Config *cfg, cJSON *msgs, cJSON *tools,
            calls included (asserted by test_recorded_round_pairs_every_call). */
         if (has_tool_calls && !round_has_command(resp.tool_calls)) {
             response_free(&resp);   /* discard: the empty call never enters history */
+            if (++empty_retries >= max_empty_retries) {
+                fprintf(stderr, "error: %d consecutive empty tool-call rounds; aborting turn\n",
+                        empty_retries);
+                goto fail;
+            }
             continue;
         }
+        empty_retries = 0;
 
         cJSON_AddItemToArray(msgs, resp.msg); resp.msg = NULL;
+        responded = 1;
 
         /* Complete tool-call pairs before taking a compaction snapshot. */
         if (has_tool_calls) process_tool_calls(resp.tool_calls, msgs, log);
@@ -617,6 +700,12 @@ static int agent_run(const Config *cfg, cJSON *msgs, cJSON *tools,
         response_free(&resp); return 0;
     }
     fprintf(stderr, "error: max turns (%d) reached\n", cfg->max_turns);
+fail:
+    /* If the turn failed before any assistant message was recorded, remove the
+       dangling user message so subsequent turns don't accumulate consecutive
+       user messages. */
+    if (!responded && cJSON_GetArraySize(msgs) > 0)
+        cJSON_DeleteItemFromArray(msgs, cJSON_GetArraySize(msgs) - 1);
     return -1;
 }
 
@@ -703,7 +792,10 @@ int main(int argc, char **argv) {
             if (!strcmp(input, "/quit") || !strcmp(input, "/exit")) {
                 free(input); break;
             }
-            agent_run(&cfg, msgs, tools, input, log, &pending);
+            if (agent_run(&cfg, msgs, tools, input, log, &pending) != 0) {
+                fprintf(stderr, "error: turn failed\n");
+                log_write(log, "ERR", "turn failed");
+            }
             free(input);
             printf("\n<<TURN_COMPLETE>>\n");
             fflush(stdout);

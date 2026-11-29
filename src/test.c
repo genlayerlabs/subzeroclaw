@@ -519,6 +519,125 @@ static void test_config_scrubs_env(void) {
     else FAIL("env not scrubbed after load");
 }
 
+static void test_config_long_request_extra(void) {
+    TEST("config: long request_extra (>2048 bytes)");
+    char dir[] = "/tmp/.szc_cfg_XXXXXX";
+    assert(mkdtemp(dir));
+    char sub[256], cfg_path[300];
+    snprintf(sub, sizeof(sub), "%s/.subzeroclaw", dir);
+    mkdir(sub, 0755);
+    snprintf(cfg_path, sizeof(cfg_path), "%s/config", sub);
+
+    /* Build a >3000 byte JSON object (< MAX_EXTRA = 8192) */
+    char pad[3000];
+    memset(pad, 'a', sizeof(pad) - 1);
+    pad[sizeof(pad) - 1] = '\0';
+    FILE *f = fopen(cfg_path, "w");
+    assert(f);
+    fprintf(f, "api_key = sk-long-extra\n");
+    fprintf(f, "request_extra = {\"pad\":\"%s\",\"tail\":\"ok\"}\n", pad);
+    fclose(f);
+
+    char *old_home = getenv("HOME") ? strdup(getenv("HOME")) : NULL;
+    setenv("HOME", dir, 1);
+    unsetenv("SUBZEROCLAW_API_KEY");
+    unsetenv("SUBZEROCLAW_REQUEST_EXTRA");
+    Config cfg;
+    int rc = config_load(&cfg);
+    if (old_home) { setenv("HOME", old_home, 1); free(old_home); }
+    else unsetenv("HOME");
+
+    unlink(cfg_path);
+    rmdir(sub);
+    rmdir(dir);
+
+    cJSON *parsed = (rc == 0) ? cJSON_Parse(cfg.request_extra) : NULL;
+    cJSON *tail = parsed ? cJSON_GetObjectItem(parsed, "tail") : NULL;
+    if (rc == 0 && strlen(cfg.request_extra) > 2048 &&
+        tail && cJSON_IsString(tail) && strcmp(tail->valuestring, "ok") == 0)
+        PASS();
+    else
+        FAIL("long request_extra truncated or failed to parse");
+    if (parsed) cJSON_Delete(parsed);
+}
+
+static void test_config_invalid_max_turns(void) {
+    TEST("config: rejects max_turns <= 0");
+    char dir[] = "/tmp/.szc_mt_XXXXXX";
+    assert(mkdtemp(dir));
+    char sub[256], cfg_path[300];
+    snprintf(sub, sizeof(sub), "%s/.subzeroclaw", dir);
+    mkdir(sub, 0755);
+    snprintf(cfg_path, sizeof(cfg_path), "%s/config", sub);
+
+    FILE *f = fopen(cfg_path, "w");
+    assert(f);
+    fprintf(f, "api_key = sk-mt\nmax_turns = 0\nmax_turns = -5\n");
+    fclose(f);
+
+    char *old_home = getenv("HOME") ? strdup(getenv("HOME")) : NULL;
+    setenv("HOME", dir, 1);
+    unsetenv("SUBZEROCLAW_API_KEY");
+    Config cfg;
+    int rc = config_load(&cfg);
+    if (old_home) { setenv("HOME", old_home, 1); free(old_home); }
+    else unsetenv("HOME");
+
+    unlink(cfg_path);
+    rmdir(sub);
+    rmdir(dir);
+
+    if (rc == 0 && cfg.max_turns == 200) PASS();
+    else FAIL("invalid max_turns was not rejected");
+}
+
+static void test_malformed_tool_calls_null_guards(void) {
+    TEST("process_tool_calls: null name/args/id guards");
+    const char *tc_json = "["
+        "{\"id\":\"call_nulls\",\"function\":{\"name\":null,\"arguments\":null}},"
+        "{\"id\":\"call_nofn\"},"
+        "{\"id\":null,\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}"
+        "]";
+    cJSON *tool_calls = cJSON_Parse(tc_json);
+    assert(tool_calls);
+    cJSON *msgs = cJSON_CreateArray();
+    process_tool_calls(tool_calls, msgs, NULL);
+
+    int n = cJSON_GetArraySize(msgs);
+    int seen_nulls = 0, seen_nofn = 0;
+    for (int i = 0; i < n; i++) {
+        cJSON *m = cJSON_GetArrayItem(msgs, i);
+        cJSON *tcid = cJSON_GetObjectItem(m, "tool_call_id");
+        cJSON *content = cJSON_GetObjectItem(m, "content");
+        if (tcid && cJSON_IsString(tcid) && content && cJSON_IsString(content)) {
+            if (!strcmp(tcid->valuestring, "call_nulls") && strstr(content->valuestring, "error"))
+                seen_nulls = 1;
+            if (!strcmp(tcid->valuestring, "call_nofn") && strstr(content->valuestring, "error"))
+                seen_nofn = 1;
+        }
+    }
+
+    /* Also verify parse_response guards null error.message */
+    Response resp;
+    int err_rc = parse_response("{\"error\":{\"message\":null}}", &resp);
+
+    if (n == 2 && seen_nulls && seen_nofn && err_rc == -1) PASS();
+    else FAIL("malformed tool call / null guard failed");
+
+    cJSON_Delete(tool_calls);
+    cJSON_Delete(msgs);
+}
+
+static void test_shell_output_truncation(void) {
+    TEST("shell: reports [truncated] past MAX_OUTPUT");
+    char *r = tool_execute("shell",
+        "{\"command\": \"dd if=/dev/zero bs=1024 count=140 2>/dev/null | tr '\\\\0' 'A'\"}");
+    assert(r);
+    if (strstr(r, "[exit:0]") == r && strstr(r, "[truncated]")) PASS();
+    else FAIL("missing [exit:0] or [truncated]");
+    free(r);
+}
+
 /* ======== MAIN ======== */
 
 static void test_parse_compact_flag(void) {
@@ -600,6 +719,10 @@ int main(void) {
     test_config_no_key();
     test_config_defaults();
     test_config_scrubs_env();
+    test_config_long_request_extra();
+    test_config_invalid_max_turns();
+    test_malformed_tool_calls_null_guards();
+    test_shell_output_truncation();
 
     printf("\n  ═══════════════════════════════════════════\n");
     printf("  %d passed, %d failed\n\n", tests_passed, tests_failed);

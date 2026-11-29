@@ -55,7 +55,11 @@ class RuntimeTest(unittest.TestCase):
                     case.release_compact.wait(10)
                 else:
                     case.requests.append(body)
-                    response, status = case.chat(body), 200
+                    res = case.chat(body)
+                    if isinstance(res, tuple):
+                        response, status = res
+                    else:
+                        response, status = res, 200
                 payload = json.dumps(response).encode()
                 try:
                     self.send_response(status)
@@ -208,6 +212,73 @@ class RuntimeTest(unittest.TestCase):
                                 capture_output=True, timeout=5)
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(marker.exists())
+
+    def test_failed_http_turn_rolls_back_user_message_and_recovers(self):
+        def chat(body):
+            if len(self.requests) == 1:
+                return ({"error": {"message": "upstream 500"}}, 500)
+            return answer("recovered-ok")
+        self.chat = chat
+        # Turn 1 fails with HTTP 500; framing must still complete and log error.
+        self.turn("first-fail")
+        # Turn 2 succeeds and must not see the dangling failed user message.
+        self.assertIn(b"recovered-ok", self.turn("second-ok"))
+        msgs = self.requests[-1]["messages"]
+        self.assertNotIn({"role": "user", "content": "first-fail"}, msgs)
+        self.assertIn({"role": "user", "content": "second-ok"}, msgs)
+        self.assertIn("turn failed", self.log())
+
+    def test_shell_tool_does_not_steal_piped_stdin(self):
+        def chat(body):
+            if len(self.requests) == 1:
+                res = answer(tool=True)
+                res["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = (
+                    json.dumps({"command": "cat"})
+                )
+                return res
+            if len(self.requests) == 2:
+                return answer("first-done")
+            return answer("second-done")
+        self.chat = chat
+        # Write both NUL-framed turns before reading, so a shell `cat` inheriting
+        # stdin would consume "second\0" if stdin wasn't redirected from /dev/null.
+        self.proc.stdin.write(b"first\0second\0")
+        self.proc.stdin.flush()
+
+        def read_until_complete():
+            output = b""
+            while True:
+                line = self.lines.get(timeout=5)
+                self.assertTrue(line, "runtime exited before turn completion")
+                output += line
+                if b"<<TURN_COMPLETE>>" in line:
+                    return output
+
+        out1 = read_until_complete()
+        out2 = read_until_complete()
+        self.assertIn(b"first-done", out1)
+        self.assertIn(b"second-done", out2)
+        # Ensure `cat` got empty input (did not capture "second").
+        tool_msgs = [m for m in self.requests[1]["messages"] if m.get("role") == "tool"]
+        self.assertEqual(len(tool_msgs), 1)
+        self.assertNotIn("second", tool_msgs[0]["content"])
+
+    def test_empty_tool_call_retry_loop_is_capped(self):
+        def chat(body):
+            if any(m.get("content") == "empty-loop" for m in body["messages"]):
+                res = answer(tool=True)
+                res["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] = ""
+                return res
+            return answer("after-cap")
+        self.chat = chat
+        self.turn("empty-loop")
+        # Capped at 3 attempts, not max_turns (30).
+        self.assertEqual(len(self.requests), 3)
+        # Next turn recovers and does not see the rolled-back user message.
+        self.assertIn(b"after-cap", self.turn("fresh-turn"))
+        msgs = self.requests[-1]["messages"]
+        self.assertNotIn({"role": "user", "content": "empty-loop"}, msgs)
+        self.assertIn({"role": "user", "content": "fresh-turn"}, msgs)
 
 
 if __name__ == "__main__":
