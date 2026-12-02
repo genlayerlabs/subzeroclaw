@@ -168,6 +168,35 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(messages[-1]["tool_call_id"], "call-1")
         self.assertIn("tool-ok", messages[-1]["content"])
 
+    def shell(self, *commands):
+        result = answer(tool=True)
+        call = result["choices"][0]["message"]["tool_calls"][0]
+        result["choices"][0]["message"]["tool_calls"] = [
+            dict(call, id=f"call-{i}", function={"name": "shell", "arguments": json.dumps({"command": c})})
+            for i, c in enumerate(commands)]
+        return result
+
+    END = 'touch "$SUBZEROCLAW_END_TURN_FILE"'
+
+    def test_end_turn_file_ends_turn_without_another_call(self):
+        self.chat = lambda body: self.shell("echo sent && " + self.END)
+        self.turn("first")
+        self.assertEqual(len(self.requests), 1)
+        self.chat = lambda body: answer("second-ok")
+        self.assertIn(b"second-ok", self.turn("second"))
+        messages = self.requests[-1]["messages"]
+        self.assertEqual([m["role"] for m in messages[-3:]], ["assistant", "tool", "user"])
+        self.assertTrue(messages[-2]["content"].startswith("[exit:0] sent"))
+
+    def test_end_turn_file_waits_when_the_round_has_other_calls(self):
+        def chat(body):
+            if len(self.requests) == 1:
+                return self.shell(self.END, "echo unread")
+            return answer("kept-going")
+        self.chat = chat
+        self.assertIn(b"kept-going", self.turn("first"))
+        self.assertEqual(len(self.requests), 2)
+
     def test_one_pending_compaction_and_shutdown_cleanup(self):
         self.chat = lambda body: answer(compact=True)
         self.turn("first")

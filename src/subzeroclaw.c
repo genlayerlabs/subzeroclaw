@@ -551,7 +551,12 @@ static void compact_stop(Compaction *pending) {
     compact_clear(pending);
 }
 
-static void process_tool_calls(cJSON *tool_calls, cJSON *msgs, FILE *log) {
+static int process_tool_calls(cJSON *tool_calls, cJSON *msgs, FILE *log) {
+    char end_dir[] = "/tmp/.szc_end_XXXXXX", end_file[32] = "";
+    if (mkdtemp(end_dir)) {
+        snprintf(end_file, sizeof(end_file), "%s/done", end_dir);
+        setenv("SUBZEROCLAW_END_TURN_FILE", end_file, 1);
+    }
     cJSON *tc = NULL;
     cJSON_ArrayForEach(tc, tool_calls) {
         cJSON *id = cJSON_GetObjectItem(tc, "id");
@@ -580,6 +585,9 @@ static void process_tool_calls(cJSON *tool_calls, cJSON *msgs, FILE *log) {
         cJSON_AddItemToArray(msgs, tm);
         free(result);
     }
+    int done = !unlink(end_file) && cJSON_GetArraySize(tool_calls) == 1;
+    rmdir(end_dir);
+    return done;
 }
 
 /* Does this tool-call round contain at least one call with a usable (non-empty)
@@ -641,11 +649,12 @@ static int agent_run(const Config *cfg, cJSON *msgs, cJSON *tools,
         cJSON_AddItemToArray(msgs, resp.msg); resp.msg = NULL;
 
         /* Complete tool-call pairs before taking a compaction snapshot. */
-        if (has_tool_calls) process_tool_calls(resp.tool_calls, msgs, log);
+        int done = has_tool_calls && process_tool_calls(resp.tool_calls, msgs, log);
 
         if (resp.compact && !pending->pid && cfg->compact_extra[0])
             compact_fire(cfg, msgs, pending, NULL);
 
+        if (done) { response_free(&resp); return 0; }
         if (has_tool_calls) {
             response_free(&resp); continue;
         }
