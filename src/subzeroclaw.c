@@ -551,23 +551,19 @@ static void compact_stop(Compaction *pending) {
     compact_clear(pending);
 }
 
-/* A command can end the turn itself: it touches $SUBZEROCLAW_END_TURN_FILE when
-   its work IS the answer (e.g. a reply was delivered), and the loop returns
-   without asking the model to confirm. That confirmation is an empty completion
-   at best: a whole round trip per turn for nothing. A file, not output or an
-   exit status: nothing a command merely prints can end the turn, and the command
-   still exits 0. The directory is private, so no other user can plant the file. */
-static char end_dir[32], end_file[48];
+/* A command whose work IS the answer (a reply was delivered) touches
+   $SUBZEROCLAW_END_TURN_FILE and the loop returns without one more model call.
+   A file in a private dir: nothing a command prints, and no other user, can end
+   the turn; the command still exits 0. Only a round of ONE call can end it:
+   with several, the model has not read the others yet. */
+static char end_dir[] = "/tmp/.szc_end_XXXXXX", end_file[32];
 
 static void end_turn_init(void) {
-    snprintf(end_dir, sizeof(end_dir), "/tmp/.szc_end_XXXXXX");
-    if (!mkdtemp(end_dir)) { end_dir[0] = '\0'; return; }
+    if (!mkdtemp(end_dir)) return;
     snprintf(end_file, sizeof(end_file), "%s/done", end_dir);
     setenv("SUBZEROCLAW_END_TURN_FILE", end_file, 1);
 }
 
-/* Runs every call in the round; returns 1 if the round ended the turn. Only a
-   round of ONE call can: with several, the model has not read the others yet. */
 static int process_tool_calls(cJSON *tool_calls, cJSON *msgs, FILE *log) {
     cJSON *tc = NULL;
     cJSON_ArrayForEach(tc, tool_calls) {
@@ -597,7 +593,7 @@ static int process_tool_calls(cJSON *tool_calls, cJSON *msgs, FILE *log) {
         cJSON_AddItemToArray(msgs, tm);
         free(result);
     }
-    return end_file[0] && !unlink(end_file) && cJSON_GetArraySize(tool_calls) == 1;
+    return !unlink(end_file) && cJSON_GetArraySize(tool_calls) == 1;
 }
 
 /* Does this tool-call round contain at least one call with a usable (non-empty)
