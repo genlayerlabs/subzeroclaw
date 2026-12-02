@@ -551,15 +551,12 @@ static void compact_stop(Compaction *pending) {
     compact_clear(pending);
 }
 
-static char end_dir[] = "/tmp/.szc_end_XXXXXX", end_file[32];
-
-static void end_turn_init(void) {
-    if (!mkdtemp(end_dir)) return;
-    snprintf(end_file, sizeof(end_file), "%s/done", end_dir);
-    setenv("SUBZEROCLAW_END_TURN_FILE", end_file, 1);
-}
-
 static int process_tool_calls(cJSON *tool_calls, cJSON *msgs, FILE *log) {
+    char end_dir[] = "/tmp/.szc_end_XXXXXX", end_file[32] = "";
+    if (mkdtemp(end_dir)) {
+        snprintf(end_file, sizeof(end_file), "%s/done", end_dir);
+        setenv("SUBZEROCLAW_END_TURN_FILE", end_file, 1);
+    }
     cJSON *tc = NULL;
     cJSON_ArrayForEach(tc, tool_calls) {
         cJSON *id = cJSON_GetObjectItem(tc, "id");
@@ -588,7 +585,9 @@ static int process_tool_calls(cJSON *tool_calls, cJSON *msgs, FILE *log) {
         cJSON_AddItemToArray(msgs, tm);
         free(result);
     }
-    return !unlink(end_file) && cJSON_GetArraySize(tool_calls) == 1;
+    int done = !unlink(end_file) && cJSON_GetArraySize(tool_calls) == 1;
+    rmdir(end_dir);
+    return done;
 }
 
 /* Does this tool-call round contain at least one call with a usable (non-empty)
@@ -725,7 +724,6 @@ int main(int argc, char **argv) {
     cJSON *tools = cJSON_Parse(TOOLS_JSON);
     Compaction pending = {0};
     int rc = 0;
-    end_turn_init();
     fprintf(stderr, "subzeroclaw · %s\n", sid);
 
     if (argc > 1) {
@@ -757,7 +755,6 @@ int main(int argc, char **argv) {
         }
     }
     compact_stop(&pending);
-    unlink(end_file); rmdir(end_dir);
     cJSON_Delete(msgs); cJSON_Delete(tools); free(sysprompt);
     if (log) fclose(log);
     return rc;
