@@ -551,7 +551,24 @@ static void compact_stop(Compaction *pending) {
     compact_clear(pending);
 }
 
-static void process_tool_calls(cJSON *tool_calls, cJSON *msgs, FILE *log) {
+/* A command can end the turn itself: it touches $SUBZEROCLAW_END_TURN_FILE when
+   its work IS the answer (e.g. a reply was delivered), and the loop returns
+   without asking the model to confirm. That confirmation is an empty completion
+   at best: a whole round trip per turn for nothing. A file, not output or an
+   exit status: nothing a command merely prints can end the turn, and the command
+   still exits 0. The directory is private, so no other user can plant the file. */
+static char end_dir[32], end_file[48];
+
+static void end_turn_init(void) {
+    snprintf(end_dir, sizeof(end_dir), "/tmp/.szc_end_XXXXXX");
+    if (!mkdtemp(end_dir)) { end_dir[0] = '\0'; return; }
+    snprintf(end_file, sizeof(end_file), "%s/done", end_dir);
+    setenv("SUBZEROCLAW_END_TURN_FILE", end_file, 1);
+}
+
+/* Runs every call in the round; returns 1 if the round ended the turn. Only a
+   round of ONE call can: with several, the model has not read the others yet. */
+static int process_tool_calls(cJSON *tool_calls, cJSON *msgs, FILE *log) {
     cJSON *tc = NULL;
     cJSON_ArrayForEach(tc, tool_calls) {
         cJSON *id = cJSON_GetObjectItem(tc, "id");
@@ -580,6 +597,7 @@ static void process_tool_calls(cJSON *tool_calls, cJSON *msgs, FILE *log) {
         cJSON_AddItemToArray(msgs, tm);
         free(result);
     }
+    return end_file[0] && !unlink(end_file) && cJSON_GetArraySize(tool_calls) == 1;
 }
 
 /* Does this tool-call round contain at least one call with a usable (non-empty)
@@ -641,11 +659,12 @@ static int agent_run(const Config *cfg, cJSON *msgs, cJSON *tools,
         cJSON_AddItemToArray(msgs, resp.msg); resp.msg = NULL;
 
         /* Complete tool-call pairs before taking a compaction snapshot. */
-        if (has_tool_calls) process_tool_calls(resp.tool_calls, msgs, log);
+        int done = has_tool_calls && process_tool_calls(resp.tool_calls, msgs, log);
 
         if (resp.compact && !pending->pid && cfg->compact_extra[0])
             compact_fire(cfg, msgs, pending, NULL);
 
+        if (done) { response_free(&resp); return 0; }
         if (has_tool_calls) {
             response_free(&resp); continue;
         }
@@ -715,6 +734,7 @@ int main(int argc, char **argv) {
     cJSON *tools = cJSON_Parse(TOOLS_JSON);
     Compaction pending = {0};
     int rc = 0;
+    end_turn_init();
     fprintf(stderr, "subzeroclaw · %s\n", sid);
 
     if (argc > 1) {
@@ -746,6 +766,7 @@ int main(int argc, char **argv) {
         }
     }
     compact_stop(&pending);
+    unlink(end_file); rmdir(end_dir);
     cJSON_Delete(msgs); cJSON_Delete(tools); free(sysprompt);
     if (log) fclose(log);
     return rc;
