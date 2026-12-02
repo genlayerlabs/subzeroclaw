@@ -551,11 +551,6 @@ static void compact_stop(Compaction *pending) {
     compact_clear(pending);
 }
 
-/* A command whose work IS the answer (a reply was delivered) touches
-   $SUBZEROCLAW_END_TURN_FILE and the loop returns without one more model call.
-   A file in a private dir: nothing a command prints, and no other user, can end
-   the turn; the command still exits 0. Only a round of ONE call can end it:
-   with several, the model has not read the others yet. */
 static char end_dir[] = "/tmp/.szc_end_XXXXXX", end_file[32];
 
 static void end_turn_init(void) {

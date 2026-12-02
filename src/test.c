@@ -355,8 +355,6 @@ static void test_recorded_round_pairs_every_call(void) {
     cJSON_Delete(msgs);
 }
 
-/* A command ends the turn by touching $SUBZEROCLAW_END_TURN_FILE, and only when
-   it is the round's single call. Output and exit status never do. */
 static void test_end_turn_file(void) {
     TEST("end-turn file: one-call round ends, others don't");
     end_turn_init();
@@ -369,8 +367,8 @@ static void test_end_turn_file(void) {
     cJSON_AddItemToArray(plain, mk_tool_call("c4", "{\"command\":\"echo $SUBZEROCLAW_END_TURN_FILE; exit 111\"}"));
     int ok =
         process_tool_calls(one, msgs, NULL) == 1 &&
-        process_tool_calls(two, msgs, NULL) == 0 &&     /* the model must read c3 first */
-        access(end_file, F_OK) != 0 &&                  /* ...and the request does not leak on */
+        process_tool_calls(two, msgs, NULL) == 0 &&
+        access(end_file, F_OK) != 0 &&
         process_tool_calls(plain, msgs, NULL) == 0 &&
         cJSON_GetArraySize(msgs) == 4;
     if (ok) PASS(); else FAIL("end-turn file mismatch");

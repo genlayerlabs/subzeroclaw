@@ -182,7 +182,6 @@ class RuntimeTest(unittest.TestCase):
         self.chat = lambda body: self.shell("echo sent && " + self.END)
         self.turn("first")
         self.assertEqual(len(self.requests), 1)
-        # The finished round stays paired in history for the next turn, exit 0.
         self.chat = lambda body: answer("second-ok")
         self.assertIn(b"second-ok", self.turn("second"))
         messages = self.requests[-1]["messages"]
